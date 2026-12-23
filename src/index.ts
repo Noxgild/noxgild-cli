@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_ACCOUNT_ORIGIN = 'https://app.noxgild.com';
-export const CLI_VERSION = '1.0.2';
+export const CLI_VERSION = '1.0.3';
 type Platform = 'win32' | 'darwin' | 'linux';
 type Arch = 'x64' | 'arm64';
 
@@ -109,12 +109,52 @@ export function installedRuntimePaths(
     dataHome: path.join(path.dirname(agentRoot), 'NoxgildData'),
   };
 }
+async function selectWindowsDoctorHome(
+  canonical: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const legacy = path.join(path.dirname(canonical), 'AgentPort');
+  const configured = env.NOXGILD_HOME;
+  const legacyConfigured = env.AGENTPORT_HOME;
+  if (
+    configured &&
+    legacyConfigured &&
+    path.resolve(configured).toLowerCase() !== path.resolve(legacyConfigured).toLowerCase()
+  ) {
+    throw new Error('Conflicting Noxgild data homes; set NOXGILD_HOME and AGENTPORT_HOME consistently.');
+  }
+  const explicit = configured || legacyConfigured;
+  if (explicit) {
+    if (!path.isAbsolute(explicit)) throw new Error('Noxgild data home must be an absolute directory.');
+    return path.resolve(explicit);
+  }
+  async function enrolled(home: string): Promise<boolean> {
+    try {
+      if (!(await fs.stat(path.join(home, 'device.json'))).isFile())
+        throw new Error('Noxgild enrollment path is not a file.');
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+  const [current, older] = await Promise.all([enrolled(canonical), enrolled(legacy)]);
+  if (current && older)
+    throw new Error('Multiple Noxgild enrollments found; set NOXGILD_HOME to the intended data directory.');
+  return older ? legacy : canonical;
+}
+
 export async function doctor(options: DoctorOptions = {}): Promise<void> {
   const platform = options.platform ?? normalizedPlatform();
   const posixDataHome =
     platform === 'darwin'
       ? path.join(os.homedir(), 'Library', 'Application Support', 'Noxgild')
-      : path.join(process.env.XDG_DATA_HOME?.trim() || path.join(os.homedir(), '.local', 'share'), 'noxgild');
+      : path.join(
+          process.env.XDG_STATE_HOME && path.isAbsolute(process.env.XDG_STATE_HOME)
+            ? process.env.XDG_STATE_HOME
+            : path.join(os.homedir(), '.local', 'state'),
+          'noxgild',
+        );
   const posixRoot = options.agentRoot ?? path.join(posixDataHome, 'runtime');
   const runtime =
     platform === 'win32'
@@ -131,9 +171,13 @@ export async function doctor(options: DoctorOptions = {}): Promise<void> {
   await fs.access(runtime.main).catch(() => {
     throw new Error('Noxgild runtime is incomplete. Reconnect this computer to repair the installation.');
   });
+  const selectedHome =
+    platform === 'win32'
+      ? await selectWindowsDoctorHome(runtime.dataHome, options.agentRoot ? {} : process.env)
+      : runtime.dataHome;
   const code = await (options.runner ?? run)(runtime.node, [runtime.main, 'doctor'], {
     stdio: 'inherit',
-    env: { ...process.env, NOXGILD_HOME: runtime.dataHome },
+    env: { ...process.env, NOXGILD_HOME: selectedHome, AGENTPORT_HOME: selectedHome },
   });
   if (code !== 0) throw new Error(`Noxgild doctor exited with code ${code}.`);
 }
@@ -141,7 +185,7 @@ export async function doctor(options: DoctorOptions = {}): Promise<void> {
 async function installPosix(grant: any): Promise<void> {
   if (grant.installer !== 'posix') throw new Error('Noxgild returned an unexpected installer type.');
   const temp = path.join(os.tmpdir(), `noxgild-installer-${process.pid}-${Date.now()}.sh`);
-  const response = await fetch(String(grant.installerUrl));
+  const response = await fetch(String(grant.installerUrl), { signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`Could not download Noxgild installer (${response.status}).`);
   await fs.writeFile(temp, Buffer.from(await response.arrayBuffer()), {
     mode: 0o700,
@@ -155,6 +199,7 @@ async function installPosix(grant: any): Promise<void> {
       String(grant.packageSha256),
       String(grant.deviceName || os.hostname()),
       os.homedir(),
+      String(grant.tenantId ?? ''),
     ]);
     if (code !== 0) throw new Error(`Noxgild installer exited with code ${code}.`);
   } finally {
@@ -165,7 +210,7 @@ async function installPosix(grant: any): Promise<void> {
 async function installWindows(grant: any): Promise<void> {
   if (grant.installer !== 'powershell') throw new Error('Noxgild returned an unexpected installer type.');
   const temp = path.join(os.tmpdir(), `noxgild-installer-${process.pid}-${Date.now()}.ps1`);
-  const response = await fetch(String(grant.installerUrl));
+  const response = await fetch(String(grant.installerUrl), { signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`Could not download Noxgild installer (${response.status}).`);
   await fs.writeFile(temp, Buffer.from(await response.arrayBuffer()), {
     mode: 0o600,
@@ -207,7 +252,23 @@ export interface ConnectOptions {
   arch?: Arch;
   deviceName?: string;
   open?: boolean;
+  browserOpener?: (url: string, platform: Platform) => Promise<boolean>;
   installer?: (grant: any, platform: Platform) => Promise<void>;
+  debug?: boolean;
+}
+// ASCII deliberately works in legacy Windows consoles as well as modern
+// terminals. ANSI is optional and never emitted to pipes or NO_COLOR logs.
+const BRAND_MARK = ['##       ##', '###      ##', '## ##    ##', '##   ##  ##', '##     ####', '##       ##'];
+export function connectionBanner(color = Boolean(process.stdout.isTTY && !process.env.NO_COLOR)): string {
+  const words = ['', 'N O X G I L D', '', 'Remote computer access', 'Secure. Local. Connected.', ''];
+  return BRAND_MARK.map((line, index) => {
+    const mark = color ? '\x1b[38;2;223;189;107m' + line + '\x1b[0m' : line;
+    return '  ' + mark + '    ' + words[index];
+  }).join('\n');
+}
+function terminalText(value: string) {
+  // eslint-disable-next-line no-control-regex -- Remove control characters from untrusted terminal labels.
+  return value.replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 128);
 }
 export async function connect(options: ConnectOptions = {}): Promise<void> {
   const accountOrigin = (
@@ -218,63 +279,146 @@ export async function connect(options: ConnectOptions = {}): Promise<void> {
   const platform = options.platform ?? normalizedPlatform();
   const arch = options.arch ?? normalizedArch();
   const deviceName = (options.deviceName ?? os.hostname()).trim() || 'Computer';
-  process.stdout.write(`Noxgild\nConnecting ${deviceName} (${platformLabel(platform)} ${arch})...\n`);
+  const displayName = terminalText(deviceName);
+  const debug = options.debug === true || process.env.NOXGILD_DEBUG === '1';
+  const startedAt = Date.now();
+  const step = (message: string) => process.stdout.write('  ' + message + '\n');
+  process.stdout.write('\n' + connectionBanner() + '\n\n');
+  step('Computer   ' + displayName);
+  step('Platform   ' + platformLabel(platform) + ' ' + arch);
+  process.stdout.write('\n');
 
-  const started = await requestJson(`${accountOrigin}/cli/connect/start`, {
+  const started = await requestJson(accountOrigin + '/cli/connect/start', {
     method: 'POST',
-    body: JSON.stringify({ platform, arch, deviceName }),
+    signal: AbortSignal.timeout(20_000),
+    body: JSON.stringify({ platform, arch, deviceName, verificationMode: 'code' }),
   });
-  if (started.status === 409 && started.code === 'PLATFORM_NOT_AVAILABLE') {
+  if (started.status === 409 && started.code === 'PLATFORM_NOT_AVAILABLE')
     throw new Error(
-      `${platformLabel(platform)} ${arch} is recognized by Noxgild, but its local runtime is not published yet.`,
+      platformLabel(platform) +
+        ' ' +
+        arch +
+        ' is recognized by Noxgild, but its local runtime is not published yet.',
     );
-  }
   if (
     started.status !== 201 ||
     !started.data?.sessionId ||
     !started.data?.pollSecret ||
     !started.data?.verificationUri
-  ) {
+  )
     throw new Error(started.error || 'Could not start Noxgild connection.');
-  }
-
   const verificationUri = String(started.data.verificationUri);
-  const opened = options.open === false ? false : await openBrowser(verificationUri, platform);
-  process.stdout.write(
-    opened
-      ? 'Approve this computer in the browser window that just opened.\n'
-      : `Open this URL to approve the computer:\n${verificationUri}\n`,
-  );
-  process.stdout.write('Waiting for approval...\n');
-
+  const url = new URL(verificationUri);
+  if (
+    (url.origin !== 'https://app.noxgild.com' && url.origin !== new URL(accountOrigin).origin) ||
+    url.username ||
+    url.password ||
+    url.searchParams.get('connect') !== started.data.sessionId
+  )
+    throw new Error('Invalid Noxgild verification address.');
+  const verificationCode =
+    typeof started.data.verificationCode === 'string' &&
+    /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/.test(started.data.verificationCode)
+      ? started.data.verificationCode
+      : null;
+  if (started.data.verificationCode && !verificationCode) throw new Error('Invalid verification code.');
+  step('1. Open the verification page in your browser.');
+  step(verificationUri);
+  if (verificationCode) {
+    process.stdout.write('\n');
+    step('2. Confirm this code:  ' + verificationCode);
+  }
   const deadline = Date.parse(started.data.expiresAt || '') || Date.now() + 10 * 60_000;
+  step('Expires in ' + Math.max(1, Math.ceil((deadline - Date.now()) / 60_000)) + ' minutes.');
+  const opened =
+    options.open === false ? false : await (options.browserOpener ?? openBrowser)(verificationUri, platform);
+  if (!opened) step('Open the URL manually to continue.');
+  process.stdout.write('\n');
+  step('Waiting for verification...');
   const interval = Math.max(1000, Math.min(5000, Number(started.data.pollIntervalSeconds ?? 2) * 1000));
+  const session = { sessionId: started.data.sessionId, pollSecret: started.data.pollSecret };
   let grant: any;
+  let transientFailures = 0;
   while (Date.now() < deadline) {
-    const polled = await requestJson(`${accountOrigin}/cli/connect/poll`, {
-      method: 'POST',
-      body: JSON.stringify({
-        sessionId: started.data.sessionId,
-        pollSecret: started.data.pollSecret,
-      }),
-    });
+    let polled: Awaited<ReturnType<typeof requestJson>>;
+    try {
+      polled = await requestJson(accountOrigin + '/cli/connect/poll', {
+        method: 'POST',
+        signal: AbortSignal.timeout(20_000),
+        body: JSON.stringify(session),
+      });
+      if (polled.status >= 500 || polled.status === 429 || polled.status === 408)
+        throw new Error('Temporary connection problem.');
+    } catch {
+      if (++transientFailures > 4)
+        throw new Error('Could not reach Noxgild after several attempts. Run the connection command again.');
+      if (transientFailures === 1) step('Temporary connection problem. Retrying...');
+      await delay(Math.min(5000, interval * transientFailures));
+      continue;
+    }
+    transientFailures = 0;
     if (polled.status === 202 || polled.data?.status === 'PENDING') {
       await delay(interval);
       continue;
     }
-    if (polled.status !== 200 || polled.data?.status !== 'APPROVED') {
-      throw new Error(polled.error || 'Noxgild connection could not be approved.');
-    }
+    if (polled.status !== 200 || polled.data?.status !== 'APPROVED')
+      throw new Error(polled.error || 'Noxgild connection could not be verified.');
     grant = polled.data;
     break;
   }
-  if (!grant) throw new Error('Noxgild connection approval expired. Run the command again.');
-
-  process.stdout.write('Approved. Installing Noxgild...\n');
-  if (options.installer) await options.installer(grant, platform);
-  else if (platform === 'win32') await installWindows(grant);
-  else await installPosix(grant);
-  process.stdout.write(`Connected: ${deviceName} is now online in Noxgild.\nRun: noxgild doctor\n`);
+  if (!grant) throw new Error('Noxgild connection expired. Run the command again.');
+  step('[OK] Computer verified');
+  step('Connecting your computer...');
+  const previous = process.env.NOXGILD_COMPACT_INSTALL;
+  if (!debug) process.env.NOXGILD_COMPACT_INSTALL = '1';
+  try {
+    if (options.installer) await options.installer(grant, platform);
+    else if (platform === 'win32') await installWindows(grant);
+    else await installPosix(grant);
+  } catch (error) {
+    if (grant.pairingExpiresAt && Date.parse(grant.pairingExpiresAt) <= Date.now()) {
+      throw new Error(
+        'Installation approval expired before the computer was confirmed connected. Run noxgild doctor first; if not connected, run noxgild connect for a new approval.',
+        { cause: error },
+      );
+    }
+    throw error;
+  } finally {
+    if (previous === undefined) delete process.env.NOXGILD_COMPACT_INSTALL;
+    else process.env.NOXGILD_COMPACT_INSTALL = previous;
+  }
+  if (verificationCode) {
+    const until = Date.now() + 90_000;
+    let ready = false;
+    while (Date.now() < until) {
+      const status = await requestJson(accountOrigin + '/cli/connect/status', {
+        method: 'POST',
+        signal: AbortSignal.timeout(15_000),
+        body: JSON.stringify(session),
+      });
+      if (status.status === 200 && status.data?.ready === true) {
+        ready = true;
+        break;
+      }
+      if (status.status !== 202)
+        throw new Error(
+          status.error || 'Connection status could not be verified. Check Computers or run noxgild doctor.',
+        );
+      await delay(2500);
+    }
+    if (!ready)
+      throw new Error(
+        'Setup finished, but the computer is not ready yet. Check Computers or run noxgild doctor.',
+      );
+    process.stdout.write('\n');
+    step('[OK] ' + displayName + ' is connected.');
+    step('Noxgild is running in the background. You can close this terminal.');
+  } else {
+    step('Setup completed. Check Computers for live connection status.');
+  }
+  step('https://app.noxgild.com/computers');
+  if (debug) step('Total elapsed: ' + Math.round((Date.now() - startedAt) / 1000) + 's');
+  process.stdout.write('\n');
 }
 
 function usage(): void {
@@ -306,7 +450,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     return 2;
   }
   try {
-    await connect();
+    await connect({ debug: argv.includes('--debug') });
     return 0;
   } catch (error) {
     process.stderr.write(`Noxgild: ${error instanceof Error ? error.message : String(error)}\n`);

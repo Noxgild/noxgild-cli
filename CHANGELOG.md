@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3 - 2026-12-22
+
+- Recover transient connection-approval polling failures and clarify expired approval recovery.
+- Show concise installer progress to help diagnose incomplete computer registration.
+
 ## 1.0.2 - 2026-10-09
 
 - Forward the approved account tenant to the Windows installer so an existing device is only reused for the correct account.
