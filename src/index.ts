@@ -144,7 +144,67 @@ async function selectWindowsDoctorHome(
   return older ? legacy : canonical;
 }
 
-export async function doctor(options: DoctorOptions = {}): Promise<void> {
+interface WindowsEnrollment {
+  runtime: ReturnType<typeof installedRuntimePaths>;
+  dataHome: string;
+  deviceId: string;
+  tenantId: string;
+  supportsReceipt: boolean;
+}
+
+async function installedWindowsEnrollment(): Promise<WindowsEnrollment | undefined> {
+  if (!process.env.LOCALAPPDATA && !process.env.NOXGILD_AGENT_ROOT) return undefined;
+  const runtime = installedRuntimePaths();
+  const dataHome = await selectWindowsDoctorHome(runtime.dataHome);
+  let enrollment: { deviceId?: unknown; tenantId?: unknown };
+  try {
+    enrollment = JSON.parse(await fs.readFile(path.join(dataHome, 'device.json'), 'utf8'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  if (!enrollment.deviceId && !enrollment.tenantId) return undefined;
+  if (
+    typeof enrollment.deviceId !== 'string' ||
+    !/^dev_[a-f0-9]{32}$/.test(enrollment.deviceId) ||
+    typeof enrollment.tenantId !== 'string' ||
+    !enrollment.tenantId
+  )
+    throw new Error('The existing Noxgild enrollment could not be verified.');
+  const protocol = path.join(path.dirname(runtime.main), 'cli-attach.js');
+  const supportsReceipt = await Promise.all(
+    [runtime.node, runtime.main, protocol].map((file) => fs.access(file)),
+  ).then(
+    () => true,
+    () => false,
+  );
+  return { runtime, dataHome, deviceId: enrollment.deviceId, tenantId: enrollment.tenantId, supportsReceipt };
+}
+
+async function requestWindowsReadiness(enrollment: WindowsEnrollment, sessionId: string): Promise<void> {
+  if (!enrollment.supportsReceipt)
+    throw new Error('The installed runtime is missing the connection protocol.');
+  const result = await run(enrollment.runtime.node, [
+    enrollment.runtime.main,
+    'cli-attach',
+    '--data-home',
+    enrollment.dataHome,
+    '--expected-device-id',
+    enrollment.deviceId,
+    '--expected-tenant-id',
+    enrollment.tenantId,
+    '--cli-session',
+    sessionId,
+  ]);
+  if (result !== 0)
+    throw new Error('The approved computer could not start its existing background connection.');
+}
+
+async function runInstalledCommand(
+  command: 'doctor' | 'configure',
+  args: string[],
+  options: DoctorOptions,
+): Promise<void> {
   const platform = options.platform ?? normalizedPlatform();
   const posixDataHome =
     platform === 'darwin'
@@ -175,14 +235,41 @@ export async function doctor(options: DoctorOptions = {}): Promise<void> {
     platform === 'win32'
       ? await selectWindowsDoctorHome(runtime.dataHome, options.agentRoot ? {} : process.env)
       : runtime.dataHome;
-  const code = await (options.runner ?? run)(runtime.node, [runtime.main, 'doctor'], {
+  const code = await (options.runner ?? run)(runtime.node, [runtime.main, command, ...args], {
     stdio: 'inherit',
     env: { ...process.env, NOXGILD_HOME: selectedHome, AGENTPORT_HOME: selectedHome },
   });
-  if (code !== 0) throw new Error(`Noxgild doctor exited with code ${code}.`);
+  if (code !== 0) throw new Error('Noxgild ' + command + ' exited with code ' + code + '.');
 }
 
-async function installPosix(grant: any): Promise<void> {
+export async function doctor(options: DoctorOptions = {}): Promise<void> {
+  await runInstalledCommand('doctor', [], options);
+}
+
+export async function configure(args: string[], options: DoctorOptions = {}): Promise<void> {
+  const settings = new Map<string, string>();
+  if (args.length % 2 !== 0)
+    throw new Error('Use configure --access-mode full|restricted [--workspaces "folder1;folder2"].');
+  for (let i = 0; i < args.length; i += 2) {
+    const key = args[i],
+      value = args[i + 1];
+    if (
+      key === undefined ||
+      value === undefined ||
+      !['--access-mode', '--workspaces'].includes(key) ||
+      settings.has(key) ||
+      value.startsWith('--')
+    )
+      throw new Error('Unsupported or repeated configure option: ' + key);
+    settings.set(key, value);
+  }
+  const mode = settings.get('--access-mode');
+  if (mode !== 'full' && mode !== 'restricted') throw new Error('Choose --access-mode full or restricted.');
+  // Pass only validated policy arguments to the locally installed runtime.
+  await runInstalledCommand('configure', args, options);
+}
+
+async function installPosix(grant: any, fullRuntime = false): Promise<void> {
   if (grant.installer !== 'posix') throw new Error('Noxgild returned an unexpected installer type.');
   const temp = path.join(os.tmpdir(), `noxgild-installer-${process.pid}-${Date.now()}.sh`);
   const response = await fetch(String(grant.installerUrl), { signal: AbortSignal.timeout(30_000) });
@@ -190,7 +277,13 @@ async function installPosix(grant: any): Promise<void> {
   await fs.writeFile(temp, Buffer.from(await response.arrayBuffer()), {
     mode: 0o700,
   });
+  const partsFile = temp + '.parts.json';
   try {
+    const parts =
+      !fullRuntime && Array.isArray(grant.packageParts) && grant.packageParts.length === 4
+        ? grant.packageParts
+        : undefined;
+    if (parts) await fs.writeFile(partsFile, JSON.stringify(parts), { mode: 0o600 });
     const code = await run('/bin/sh', [
       temp,
       String(grant.apiBaseUrl),
@@ -200,14 +293,16 @@ async function installPosix(grant: any): Promise<void> {
       String(grant.deviceName || os.hostname()),
       os.homedir(),
       String(grant.tenantId ?? ''),
+      ...(parts ? ['', partsFile, process.execPath] : []),
     ]);
     if (code !== 0) throw new Error(`Noxgild installer exited with code ${code}.`);
   } finally {
     await fs.rm(temp, { force: true }).catch(() => {});
+    await fs.rm(partsFile, { force: true }).catch(() => {});
   }
 }
 
-async function installWindows(grant: any): Promise<void> {
+async function installWindows(grant: any, cliSessionId?: string, fullRuntime = false): Promise<void> {
   if (grant.installer !== 'powershell') throw new Error('Noxgild returned an unexpected installer type.');
   const temp = path.join(os.tmpdir(), `noxgild-installer-${process.pid}-${Date.now()}.ps1`);
   const response = await fetch(String(grant.installerUrl), { signal: AbortSignal.timeout(30_000) });
@@ -215,7 +310,13 @@ async function installWindows(grant: any): Promise<void> {
   await fs.writeFile(temp, Buffer.from(await response.arrayBuffer()), {
     mode: 0o600,
   });
+  const partsFile = temp + '.parts.json';
   try {
+    const parts =
+      !fullRuntime && Array.isArray(grant.packageParts) && grant.packageParts.length === 4
+        ? grant.packageParts
+        : undefined;
+    if (parts) await fs.writeFile(partsFile, JSON.stringify(parts), { mode: 0o600 });
     const code = await run('powershell.exe', [
       '-NoProfile',
       '-ExecutionPolicy',
@@ -230,10 +331,13 @@ async function installWindows(grant: any): Promise<void> {
       String(grant.pairingCode),
       '-ApprovedTenantId',
       String(grant.tenantId ?? ''),
+      ...(cliSessionId ? ['-CliSessionId', cliSessionId] : []),
+      ...(grant.switchAccount === true ? ['-SwitchAccount'] : []),
       '-PackageUrl',
       String(grant.packageUrl),
       '-PackageSha256',
       String(grant.packageSha256),
+      ...(parts ? ['-PackagePartsPath', partsFile, '-LocalNode', process.execPath] : []),
       '-DeviceName',
       String(grant.deviceName || os.hostname()),
       '-Workspace',
@@ -243,6 +347,7 @@ async function installWindows(grant: any): Promise<void> {
     if (code !== 0) throw new Error(`Noxgild installer exited with code ${code}.`);
   } finally {
     await fs.rm(temp, { force: true }).catch(() => {});
+    await fs.rm(partsFile, { force: true }).catch(() => {});
   }
 }
 
@@ -255,6 +360,9 @@ export interface ConnectOptions {
   browserOpener?: (url: string, platform: Platform) => Promise<boolean>;
   installer?: (grant: any, platform: Platform) => Promise<void>;
   debug?: boolean;
+  reinstall?: boolean;
+  switchAccount?: boolean;
+  fullRuntime?: boolean;
 }
 // ASCII deliberately works in legacy Windows consoles as well as modern
 // terminals. ANSI is optional and never emitted to pipes or NO_COLOR logs.
@@ -288,10 +396,24 @@ export async function connect(options: ConnectOptions = {}): Promise<void> {
   step('Platform   ' + platformLabel(platform) + ' ' + arch);
   process.stdout.write('\n');
 
+  const installed =
+    platform === 'win32' && !options.installer ? await installedWindowsEnrollment() : undefined;
+  const receiptProtocol = platform === 'win32' && !options.installer ? 'device-v1' : undefined;
+  const attachOnly =
+    installed?.supportsReceipt && !options.reinstall && !options.switchAccount && !options.fullRuntime;
   const started = await requestJson(accountOrigin + '/cli/connect/start', {
     method: 'POST',
     signal: AbortSignal.timeout(20_000),
-    body: JSON.stringify({ platform, arch, deviceName, verificationMode: 'code' }),
+    body: JSON.stringify({
+      platform,
+      arch,
+      deviceName,
+      verificationMode: 'code',
+      receiptProtocol,
+      expectedDeviceId: installed?.deviceId,
+      attachOnly,
+      switchAccount: options.switchAccount,
+    }),
   });
   if (started.status === 409 && started.code === 'PLATFORM_NOT_AVAILABLE')
     throw new Error(
@@ -345,7 +467,12 @@ export async function connect(options: ConnectOptions = {}): Promise<void> {
       polled = await requestJson(accountOrigin + '/cli/connect/poll', {
         method: 'POST',
         signal: AbortSignal.timeout(20_000),
-        body: JSON.stringify(session),
+        body: JSON.stringify({
+          ...session,
+          ...(!options.installer && platform !== 'win32' && !options.fullRuntime
+            ? { packageProtocol: 'modular-v1' }
+            : {}),
+        }),
       });
       if (polled.status >= 500 || polled.status === 429 || polled.status === 408)
         throw new Error('Temporary connection problem.');
@@ -369,25 +496,60 @@ export async function connect(options: ConnectOptions = {}): Promise<void> {
   if (!grant) throw new Error('Noxgild connection expired. Run the command again.');
   step('[OK] Computer verified');
   step('Connecting your computer...');
-  const previous = process.env.NOXGILD_COMPACT_INSTALL;
-  if (!debug) process.env.NOXGILD_COMPACT_INSTALL = '1';
-  try {
-    if (options.installer) await options.installer(grant, platform);
-    else if (platform === 'win32') await installWindows(grant);
-    else await installPosix(grant);
-  } catch (error) {
-    if (grant.pairingExpiresAt && Date.parse(grant.pairingExpiresAt) <= Date.now()) {
-      throw new Error(
-        'Installation approval expired before the computer was confirmed connected. Run noxgild doctor first; if not connected, run noxgild connect for a new approval.',
-        { cause: error },
-      );
-    }
-    throw error;
-  } finally {
-    if (previous === undefined) delete process.env.NOXGILD_COMPACT_INSTALL;
-    else process.env.NOXGILD_COMPACT_INSTALL = previous;
+  if (
+    installed &&
+    typeof grant.tenantId === 'string' &&
+    grant.tenantId &&
+    installed.tenantId !== grant.tenantId &&
+    !options.switchAccount
+  ) {
+    throw new Error(
+      'The chosen account differs from the local enrollment. Restart with --switch-account to explicitly approve the change.',
+    );
   }
-  if (verificationCode) {
+  const receiptSession =
+    started.data.receiptProtocol === 'device-v1' && grant.receiptProtocol === 'device-v1';
+  if (started.data.receiptProtocol === 'device-v1' && !receiptSession)
+    throw new Error('The approved connection lost its readiness protocol. Run the connection command again.');
+  if (grant.mode === 'attach') {
+    if (
+      !receiptSession ||
+      !installed ||
+      installed.deviceId !== grant.deviceId ||
+      installed.tenantId !== grant.tenantId
+    ) {
+      throw new Error('The approved device does not match the installed enrollment.');
+    }
+    step('Using the installed Noxgild runtime.');
+    await requestWindowsReadiness(installed, session.sessionId);
+  } else {
+    const previous = process.env.NOXGILD_COMPACT_INSTALL;
+    if (!debug) process.env.NOXGILD_COMPACT_INSTALL = '1';
+    try {
+      if (options.installer) await options.installer(grant, platform);
+      else if (platform === 'win32')
+        await installWindows(grant, receiptSession ? session.sessionId : undefined, options.fullRuntime);
+      else await installPosix(grant, options.fullRuntime);
+    } catch (error) {
+      if (grant.pairingExpiresAt && Date.parse(grant.pairingExpiresAt) <= Date.now()) {
+        throw new Error(
+          'Installation approval expired before the computer was confirmed connected. Run noxgild doctor first; if not connected, run noxgild connect for a new approval.',
+          { cause: error },
+        );
+      }
+      throw error;
+    } finally {
+      if (previous === undefined) delete process.env.NOXGILD_COMPACT_INSTALL;
+      else process.env.NOXGILD_COMPACT_INSTALL = previous;
+    }
+    if (receiptSession) {
+      const enrolled = await installedWindowsEnrollment();
+      if (!enrolled || enrolled.tenantId !== grant.tenantId)
+        throw new Error('The approved enrollment did not install locally.');
+      await requestWindowsReadiness(enrolled, session.sessionId);
+    }
+  }
+  if (verificationCode || receiptSession) {
     const until = Date.now() + 90_000;
     let ready = false;
     while (Date.now() < until) {
@@ -404,7 +566,7 @@ export async function connect(options: ConnectOptions = {}): Promise<void> {
         throw new Error(
           status.error || 'Connection status could not be verified. Check Computers or run noxgild doctor.',
         );
-      await delay(2500);
+      await delay(receiptSession ? 1_000 : 2_500);
     }
     if (!ready)
       throw new Error(
@@ -423,7 +585,7 @@ export async function connect(options: ConnectOptions = {}): Promise<void> {
 
 function usage(): void {
   process.stdout.write(
-    'Noxgild CLI\n\nUsage:\n  noxgild connect\n  noxgild remote      Alias for connect\n  noxgild doctor      Check the installed computer connection\n  noxgild --version\n',
+    'Noxgild CLI\n\nUsage:\n  noxgild connect [--reinstall | --switch-account | --full-runtime]\n  noxgild remote      Alias for connect\n  noxgild doctor      Check the installed computer connection\n  noxgild configure --access-mode full|restricted [--workspaces PATHS]\n  noxgild --version\n',
   );
 }
 export async function main(argv = process.argv.slice(2)): Promise<number> {
@@ -436,9 +598,10 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     usage();
     return 0;
   }
-  if (command === 'doctor') {
+  if (command === 'doctor' || command === 'configure') {
     try {
-      await doctor();
+      if (command === 'doctor') await doctor();
+      else await configure(argv.slice(1));
       return 0;
     } catch (error) {
       process.stderr.write(`Noxgild: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -450,7 +613,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     return 2;
   }
   try {
-    await connect({ debug: argv.includes('--debug') });
+    await connect({
+      debug: argv.includes('--debug'),
+      reinstall: argv.includes('--reinstall'),
+      switchAccount: argv.includes('--switch-account'),
+      fullRuntime: argv.includes('--full-runtime'),
+    });
     return 0;
   } catch (error) {
     process.stderr.write(`Noxgild: ${error instanceof Error ? error.message : String(error)}\n`);

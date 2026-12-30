@@ -1,0 +1,73 @@
+name: Publish Noxgild CLI
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'test/**'
+      - 'scripts/**'
+      - 'package*.json'
+      - '.github/workflows/npm-publish.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified package to npm
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      - run: npm ci --no-audit --no-fund
+      - run: npm run verify
+      - run: node scripts/scan-public-tree.mjs
+      - run: node scripts/check-package.mjs --release
+      - run: node scripts/install-smoke.mjs
+      - name: Pack verified release
+        run: npm pack --json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: noxgild-cli-*.tgz
+          if-no-files-found: error
+          retention-days: 3
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+      - name: Publish verified tarball using trusted publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --version
+          npm publish ./noxgild-cli-*.tgz --access public --tag latest --provenance
+      - name: Verify registry version
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="$(tar -xOzf ./noxgild-cli-*.tgz package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).version')"
+          for attempt in {1..10}; do
+            actual="$(npm view @noxgild/cli dist-tags.latest --prefer-online 2>/dev/null || true)"
+            if [ "$actual" = "$expected" ]; then echo "Verified @noxgild/cli@$expected"; exit 0; fi
+            sleep 6
+          done
+          exit 1

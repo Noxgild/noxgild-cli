@@ -1,9 +1,12 @@
 # Changelog
 
-## 1.0.3 - 2026-12-22
+## 1.0.3 - 2026-12-29
 
 - Recover transient connection-approval polling failures and clarify expired approval recovery.
 - Show concise installer progress to help diagnose incomplete computer registration.
+- Reuse verified existing Windows enrollments and wait for a device-confirmed connection.
+- Support modular runtime installation for Windows and supported POSIX platforms.
+- Add explicit reinstall, account switching, and access-mode configuration.
 
 ## 1.0.2 - 2026-10-09
 
