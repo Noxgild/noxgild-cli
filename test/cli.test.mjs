@@ -6,6 +6,7 @@ import {
   CLI_VERSION,
   connect,
   connectionBanner,
+  configure,
   normalizedArch,
   normalizedPlatform,
   platformLabel,
@@ -152,4 +153,10 @@ test('terminal branding has no ANSI escapes when plain output is requested', () 
   assert.match(banner, /N O X G I L D/);
   assert.match(banner, /Remote computer access/);
   assert.equal(banner.includes(String.fromCharCode(27)), false);
+});
+
+test('configure rejects unsupported or ambiguous access settings before invoking the runtime', async () => {
+  await assert.rejects(() => configure(['--access-mode', 'invalid']), /Choose --access-mode/);
+  await assert.rejects(() => configure(['--access-mode', 'full', '--access-mode', 'restricted']), /repeated/);
+  await assert.rejects(() => configure(['--workspaces', 'example']), /Choose --access-mode/);
 });
